@@ -14,8 +14,10 @@ class Settings(BaseSettings):
     # Database
     database_url: str = "postgresql+psycopg://arbitrium:arbitrium@localhost:5432/arbitrium"
 
-    # Kalshi (Phase 1) — public market reads require no auth.
-    kalshi_api_base: str = "https://api.elections.kalshi.com/trade-api/v2"
+    # Kalshi (Phase 1) — public market reads require no auth. This is the host
+    # Kalshi dedicates to GETs; external-api.kalshi.com is for trading and stops
+    # answering GETs on 2027-01-14.
+    kalshi_api_base: str = "https://external-api-read.kalshi.com/trade-api/v2"
     kalshi_poll_interval_seconds: int = 300
 
     # Ingestion scoping (Phase 1). Only these Kalshi series are fetched

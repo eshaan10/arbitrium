@@ -11,9 +11,11 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Response
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from arbitrium.calibration import grading
@@ -35,6 +37,18 @@ configure_logging()
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Arbitrium API", version="0.2.0")
+
+
+@app.exception_handler(OperationalError)
+@app.exception_handler(PoolTimeoutError)
+def database_unavailable(request: Request, exc: Exception) -> JSONResponse:
+    """503, not 500: the API is up and its database is not, so a retry may work."""
+    logger.error("Database unavailable for %s: %s", request.url.path, exc)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Database unavailable"},
+        headers={"Retry-After": "10"},
+    )
 
 
 def get_db() -> Session:
@@ -189,8 +203,10 @@ def health(
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
         db_ok = True
-    except Exception:  # noqa: BLE001 - report degraded rather than crash
-        db_ok = False
+    except Exception as exc:  # noqa: BLE001 - report degraded rather than crash
+        # Logged because this is the only place the reason is visible: swallowing
+        # it left a database out of memory for weeks reading as just "unavailable".
+        logger.error("Health check could not reach the database: %s", exc)
 
     ingestion: dict[str, dict] = {}
     resolution: dict = {}
