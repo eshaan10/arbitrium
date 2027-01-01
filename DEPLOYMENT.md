@@ -2,10 +2,8 @@
 
 Backend + Postgres on **Fly.io**, frontend on **Vercel**.
 
-Everything in this file has been prepared and locally verified — the production
-image builds, both process commands import, and the release command resolves the
-migration head. The `fly`/`vercel` steps themselves require account credentials
-and have **not** been run.
+This is live: `arbitrium-api` and `arbitrium-db` on Fly, and the `arbitrium`
+project on Vercel. The database is Fly Postgres; Supabase is not involved.
 
 ---
 
@@ -20,9 +18,9 @@ only reaches back three days, so a gap is permanent. A deployed API with a dead
 scheduler is the original week-long outage wearing a different hat.
 
 Fly's `[processes]` maps that requirement directly: one image, two process
-groups (`api`, `scheduler`), mirroring `docker-compose.yml` exactly, with
-`auto_stop_machines = false` and `min_machines_running = 1` so neither can be
-scaled to zero. Railway would work, but needs two separately-configured
+groups (`api`, `scheduler`), mirroring `docker-compose.yml` exactly. The
+scheduler has no HTTP service, so autostop can never scale it to zero; the
+read-only API is suspended when idle and wakes on the next request. Railway would work, but needs two separately-configured
 services from the same repo and its idle-sleep behaviour is the wrong default
 for a process whose entire job is to not stop.
 
@@ -42,7 +40,9 @@ fly auth login
 fly apps create arbitrium-api
 
 # Managed Postgres, attached as DATABASE_URL
-fly postgres create --name arbitrium-db --region iad
+# 512 MB is the floor. At 256 MB it ran out of memory in production, dropped
+# connections for weeks, and the site read "API unreachable".
+fly postgres create --name arbitrium-db --region iad --vm-memory 512
 fly postgres attach arbitrium-db --app arbitrium-api
 ```
 
@@ -55,27 +55,32 @@ fly secrets set --app arbitrium-api \
   DATABASE_URL="postgresql+psycopg://<user>:<pass>@<host>:5432/<db>"
 ```
 
-Then the API credentials — **never committed**:
+Then the API credential — **never committed**. Kalshi needs none: only its public
+market data is read.
 
 ```bash
-fly secrets set --app arbitrium-api \
-  KALSHI_API_KEY_ID="..." \
-  KALSHI_PRIVATE_KEY="$(cat path/to/kalshi_private_key.pem)" \
-  ODDS_API_KEY="..."
+fly secrets set --app arbitrium-api ODDS_API_KEY="..."
+```
+
+Give the app a fixed outbound address (about $3.60/month). Fly's default outbound
+addresses change and can be shared with other customers, and in December 2026
+Kalshi refused the one the scheduler had with a 403 for every request:
+
+```bash
+fly ips allocate-egress --app arbitrium-api -r iad
 ```
 
 Deploy. `fly.toml` runs migrations as the release command before new machines
 take traffic:
 
 ```bash
-fly deploy
-fly scale count api=1 scheduler=1
+fly deploy --ha=false           # without it Fly adds a second, billed api machine
 ```
 
 Verify both groups are up — this matters more than the API responding:
 
 ```bash
-fly status                      # expect one api machine AND one scheduler machine
+fly status                      # expect one api machine (may be suspended) AND one started scheduler
 fly logs --app arbitrium-api    # scheduler logs "odds_api on the game-clock plan"
 curl https://arbitrium-api.fly.dev/health
 curl https://arbitrium-api.fly.dev/usage   # credit ledger; remaining_source should
@@ -122,7 +127,8 @@ resolution countdown is at risk. Plain `/health` stays 200 with a degraded body,
 because the dashboard needs to render the reason — a monitor needs a status
 code, a human needs the explanation, and conflating them serves neither.
 
-Suggested cadence: every 5 minutes, alert after two consecutive failures.
+Suggested cadence: every 5 minutes, alert after two consecutive failures. Each
+check wakes the suspended API, so frequent checks cost part of what autostop saves.
 
 Fly's own health check in `fly.toml` deliberately hits plain `/health`, not the
 strict variant: restarting the API because ingestion is stale would be the wrong
@@ -135,8 +141,6 @@ remedy for the wrong problem.
 | Where | Name | Notes |
 |---|---|---|
 | Fly | `DATABASE_URL` | must use the `postgresql+psycopg://` scheme |
-| Fly | `KALSHI_API_KEY_ID` | secret |
-| Fly | `KALSHI_PRIVATE_KEY` | secret, PEM contents |
 | Fly | `ODDS_API_KEY` | secret |
 | Fly | `KALSHI_SERIES_TICKERS` | `fly.toml` `[env]`, not a secret. Empty means Kalshi ingests nothing |
 | Fly | `ODDS_CREDITS_REMAINING_SEED` | balance to assume while `credit_log` is empty (first deploy); replaced by the first response's header |
@@ -155,7 +159,7 @@ any variable Fly does not set. Every production value has to come from Fly.
 Do not call it done until all four pass:
 
 1. `https://arbitrium-api.fly.dev/health` → `"status": "ok"`, both sources present.
-2. `fly status` → an `api` machine **and** a `scheduler` machine running.
+2. `fly status` → an `api` machine (suspended is fine) **and** a `scheduler` machine running.
 3. The Vercel URL loads the dashboard with real events, and the header status
    pill reads `Live`.
 4. Wait one Kalshi poll interval (5 min) and re-check `/health` — `age_seconds`

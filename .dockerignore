@@ -14,6 +14,7 @@
 .git
 .worktrees
 backups
+graphify-out
 **/.claude
 **/.DS_Store
 
